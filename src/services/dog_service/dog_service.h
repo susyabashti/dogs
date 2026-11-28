@@ -39,6 +39,33 @@ Dog *dog_new(const char *id,
 
 void dog_free(Dog *d);
 
+typedef enum
+{
+  DOG_PARSE_OK = 0,
+  DOG_PARSE_ERROR
+} DogParseStatus;
+
+// Convert the raw column strings of the `dogs` table (in schema column order)
+// into a heap-allocated Dog. Returns NULL and sets *out_status to
+// DOG_PARSE_ERROR when any field is NULL (NULL column or column-count drift
+// from SELECT *), a numeric field is not a valid int, or created_at does not
+// parse with "%Y-%m-%d %H:%M:%S" (a trailing timestamptz fraction/offset such
+// as "... 12:00:00.123456+00" is tolerated). On success *out_status is
+// DOG_PARSE_OK and the caller owns the Dog (free it with dog_free).
+Dog *dog_from_fields(const char *id,
+                     const char *breed,
+                     const char *country_origin,
+                     const char *fur_color,
+                     const char *eye_colors,
+                     const char *min_height_str,
+                     const char *max_height_str,
+                     const char *min_longevity_str,
+                     const char *max_longevity_str,
+                     const char *character_traits,
+                     const char *common_health_problems,
+                     const char *created_at_str,
+                     DogParseStatus *out_status);
+
 void register_dog_service_prepared_statements(void);
 
 cJSON *dog_to_json(Dog *dog);

@@ -361,6 +361,157 @@ static void test_dog_json_field_names_and_types(void **state)
 }
 
 // -------------------------------------------------
+// Row parsing: dog_from_fields (testability seam)
+// -------------------------------------------------
+
+// The 12 columns of the `dogs` table in schema order.
+static void set_default_fields(const char *f[12])
+{
+  f[0] = "123e4567-e89b-42d3-a456-426614174000";
+  f[1] = "Rottweiler";
+  f[2] = "Germany";
+  f[3] = "Black";
+  f[4] = "Brown";
+  f[5] = "50";
+  f[6] = "60";
+  f[7] = "10";
+  f[8] = "13";
+  f[9] = "Loyal, protective";
+  f[10] = "Hip dysplasia";
+  f[11] = "2023-11-14 22:13:20";
+}
+
+static Dog *parse_from_array(const char *f[12], DogParseStatus *status)
+{
+  return dog_from_fields(f[0],
+                         f[1],
+                         f[2],
+                         f[3],
+                         f[4],
+                         f[5],
+                         f[6],
+                         f[7],
+                         f[8],
+                         f[9],
+                         f[10],
+                         f[11],
+                         status);
+}
+
+static void test_dog_from_fields_valid(void **state)
+{
+  (void)state;
+  const char *f[12];
+  set_default_fields(f);
+
+  DogParseStatus status = DOG_PARSE_ERROR;
+  Dog *dog = parse_from_array(f, &status);
+  assert_int_equal(status, DOG_PARSE_OK);
+  assert_non_null(dog);
+
+  assert_string_equal(dog->id, "123e4567-e89b-42d3-a456-426614174000");
+  assert_string_equal(dog->breed, "Rottweiler");
+  assert_string_equal(dog->country_origin, "Germany");
+  assert_string_equal(dog->fur_color, "Black");
+  assert_string_equal(dog->eye_colors, "Brown");
+  assert_int_equal(dog->min_height, 50);
+  assert_int_equal(dog->max_height, 60);
+  assert_int_equal(dog->min_longevity, 10);
+  assert_int_equal(dog->max_longevity, 13);
+  assert_string_equal(dog->character_traits, "Loyal, protective");
+  assert_string_equal(dog->common_health_problems, "Hip dysplasia");
+  // 1700000000 == 2023-11-14 22:13:20 UTC
+  assert_int_equal(dog->created_at, 1700000000);
+
+  dog_free(dog);
+}
+
+static void test_dog_from_fields_malformed_created_at(void **state)
+{
+  (void)state;
+  const char *bad_dates[] = {
+      "not-a-date",
+      "2023-13-01 00:00:00",  // month out of range
+      "2023-11-14T22:13:20Z", // ISO-8601 separators, not part of the format
+      "",
+  };
+
+  for (size_t i = 0; i < sizeof(bad_dates) / sizeof(bad_dates[0]); i++)
+  {
+    const char *f[12];
+    set_default_fields(f);
+    f[11] = bad_dates[i];
+
+    DogParseStatus status = DOG_PARSE_OK;
+    Dog *dog = parse_from_array(f, &status);
+
+    // Fail safely: error status and no Dog - no crash, no garbage epoch.
+    assert_int_equal(status, DOG_PARSE_ERROR);
+    assert_null(dog);
+  }
+}
+
+static void test_dog_from_fields_null_field_strings(void **state)
+{
+  (void)state;
+  for (int i = 0; i < 12; i++)
+  {
+    const char *f[12];
+    set_default_fields(f);
+    f[i] = NULL;
+
+    DogParseStatus status = DOG_PARSE_OK;
+    Dog *dog = parse_from_array(f, &status);
+
+    assert_int_equal(status, DOG_PARSE_ERROR);
+    assert_null(dog);
+  }
+}
+
+static void test_dog_from_fields_created_at_timestamptz_suffix(void **state)
+{
+  (void)state;
+  const char *f[12];
+  set_default_fields(f);
+  // libpq renders TIMESTAMPTZ as "YYYY-MM-DD HH:MM:SS.ffffff+ZZ"; the
+  // trailing fraction/offset must not break parsing, and the epoch must
+  // match the plain prefix exactly.
+  f[11] = "2023-11-14 22:13:20.123456+00";
+
+  DogParseStatus status = DOG_PARSE_ERROR;
+  Dog *dog = parse_from_array(f, &status);
+  assert_int_equal(status, DOG_PARSE_OK);
+  assert_non_null(dog);
+  assert_int_equal(dog->created_at, 1700000000);
+
+  dog_free(dog);
+}
+
+static void test_dog_from_fields_invalid_numeric(void **state)
+{
+  (void)state;
+  const char *bad_numbers[] = {
+      "abc",
+      "12.5",
+      "",
+      "99999999999999999999", // overflows long
+  };
+
+  for (size_t i = 0; i < sizeof(bad_numbers) / sizeof(bad_numbers[0]); i++)
+  {
+    const char *f[12];
+    set_default_fields(f);
+    f[5] = bad_numbers[i];
+
+    DogParseStatus status = DOG_PARSE_OK;
+    Dog *dog = parse_from_array(f, &status);
+
+    assert_int_equal(status, DOG_PARSE_ERROR);
+    assert_null(dog);
+  }
+}
+
+// -------------------------------------------------
 // Runner
 // -------------------------------------------------
 
@@ -385,6 +536,11 @@ int main(void)
       cmocka_unit_test(test_response_single_row_cursor),
       cmocka_unit_test(test_response_empty_page_has_no_cursor),
       cmocka_unit_test(test_dog_json_field_names_and_types),
+      cmocka_unit_test(test_dog_from_fields_valid),
+      cmocka_unit_test(test_dog_from_fields_malformed_created_at),
+      cmocka_unit_test(test_dog_from_fields_null_field_strings),
+      cmocka_unit_test(test_dog_from_fields_created_at_timestamptz_suffix),
+      cmocka_unit_test(test_dog_from_fields_invalid_numeric),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

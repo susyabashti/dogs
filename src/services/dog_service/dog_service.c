@@ -3,6 +3,7 @@
 #include "stdlib.h"
 #include "string.h"
 #include "errno.h"
+#include "limits.h"
 #include "dog_service.h"
 #include "db/db.h"
 #include "time.h"
@@ -55,25 +56,115 @@ void dog_free(Dog *d)
   free(d);
 }
 
-Dog *dog_from_pg_result(PGresult *result, int row_num)
+static int parse_int_field(const char *s, int *out)
 {
-  const char *creadet_at_str = PQgetvalue(result, row_num, 11);
+  if (!s)
+    return -1;
+
+  // strtol (not atoi) so overflow and trailing garbage are detected instead
+  // of silently producing a wrong value or invoking undefined behavior.
+  errno = 0;
+  char *end = NULL;
+  long v = strtol(s, &end, 10);
+
+  if (end == s || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+    return -1;
+
+  *out = (int)v;
+  return 0;
+}
+
+Dog *dog_from_fields(const char *id,
+                     const char *breed,
+                     const char *country_origin,
+                     const char *fur_color,
+                     const char *eye_colors,
+                     const char *min_height_str,
+                     const char *max_height_str,
+                     const char *min_longevity_str,
+                     const char *max_longevity_str,
+                     const char *character_traits,
+                     const char *common_health_problems,
+                     const char *created_at_str,
+                     DogParseStatus *out_status)
+{
+  // Single NULL choke point: PQgetvalue returns NULL for both NULL columns
+  // and out-of-range column indexes (e.g. column-count drift from SELECT *).
+  if (!id || !breed || !country_origin || !fur_color || !eye_colors || !min_height_str || !max_height_str ||
+      !min_longevity_str || !max_longevity_str || !character_traits || !common_health_problems ||
+      !created_at_str)
+  {
+    if (out_status)
+      *out_status = DOG_PARSE_ERROR;
+    return NULL;
+  }
+
+  int min_height = 0;
+  int max_height = 0;
+  int min_longevity = 0;
+  int max_longevity = 0;
+  if (parse_int_field(min_height_str, &min_height) != 0 ||
+      parse_int_field(max_height_str, &max_height) != 0 ||
+      parse_int_field(min_longevity_str, &min_longevity) != 0 ||
+      parse_int_field(max_longevity_str, &max_longevity) != 0)
+  {
+    if (out_status)
+      *out_status = DOG_PARSE_ERROR;
+    return NULL;
+  }
+
+  // Zero the struct so a strptime failure cannot feed portable_timegm
+  // uninitialized fields. Success is a non-NULL return; the trailing
+  // fraction/offset of timestamptz text ("... 12:00:00.123456+00") is
+  // intentionally tolerated to keep valid rows byte-identical.
   struct tm tm;
-  strptime(creadet_at_str, "%Y-%m-%d %H:%M:%S", &tm);
+  memset(&tm, 0, sizeof(tm));
+  if (strptime(created_at_str, "%Y-%m-%d %H:%M:%S", &tm) == NULL)
+  {
+    if (out_status)
+      *out_status = DOG_PARSE_ERROR;
+    return NULL;
+  }
   time_t created_at = portable_timegm(&tm);
 
-  return dog_new(PQgetvalue(result, row_num, 0),
-                 PQgetvalue(result, row_num, 1),
-                 PQgetvalue(result, row_num, 2),
-                 PQgetvalue(result, row_num, 3),
-                 PQgetvalue(result, row_num, 4),
-                 atoi(PQgetvalue(result, row_num, 5)),
-                 atoi(PQgetvalue(result, row_num, 6)),
-                 atoi(PQgetvalue(result, row_num, 7)),
-                 atoi(PQgetvalue(result, row_num, 8)),
-                 PQgetvalue(result, row_num, 9),
-                 PQgetvalue(result, row_num, 10),
+  if (out_status)
+    *out_status = DOG_PARSE_OK;
+
+  return dog_new(id,
+                 breed,
+                 country_origin,
+                 fur_color,
+                 eye_colors,
+                 min_height,
+                 max_height,
+                 min_longevity,
+                 max_longevity,
+                 character_traits,
+                 common_health_problems,
                  created_at);
+}
+
+Dog *dog_from_pg_result(PGresult *result, int row_num)
+{
+  DogParseStatus status = DOG_PARSE_OK;
+  Dog *dog = dog_from_fields(PQgetvalue(result, row_num, 0),
+                             PQgetvalue(result, row_num, 1),
+                             PQgetvalue(result, row_num, 2),
+                             PQgetvalue(result, row_num, 3),
+                             PQgetvalue(result, row_num, 4),
+                             PQgetvalue(result, row_num, 5),
+                             PQgetvalue(result, row_num, 6),
+                             PQgetvalue(result, row_num, 7),
+                             PQgetvalue(result, row_num, 8),
+                             PQgetvalue(result, row_num, 9),
+                             PQgetvalue(result, row_num, 10),
+                             PQgetvalue(result, row_num, 11),
+                             &status);
+
+  if (status != DOG_PARSE_OK)
+    log_msg(LOG_ERROR, "[DogService] Failed to parse dog row %d (NULL or malformed field)", row_num);
+
+  return dog;
 }
 
 cJSON *dog_to_json(Dog *dog)
@@ -189,10 +280,26 @@ GetDogsByQueryStatus get_dogs_by_query(PGconn *db_conn, const char *cursor, int 
   }
 
   Dog **dogs = malloc((rows + 1) * sizeof(Dog *));
+  if (!dogs)
+  {
+    log_msg(LOG_ERROR, "Out of memory allocating dog list (rows=%d)", rows);
+    PQclear(result);
+    return GET_DOGS_BY_QUERY_ERROR;
+  }
 
   for (int i = 0; i < rows; i++)
   {
     dogs[i] = dog_from_pg_result(result, i);
+    if (!dogs[i])
+    {
+      // Mid-list parse failure: free every already-allocated Dog and the
+      // array itself so nothing leaks on the error path.
+      for (int j = 0; j < i; j++)
+        dog_free(dogs[j]);
+      free(dogs);
+      PQclear(result);
+      return GET_DOGS_BY_QUERY_ERROR;
+    }
   }
 
   dogs[rows] = NULL;
@@ -228,6 +335,11 @@ GetDogStatus get_dog_by_id(PGconn *db_conn, const char *dog_id, Dog **out_dog)
 
   // Convert row to Dog struct
   *out_dog = dog_from_pg_result(result, 0);
+  if (!*out_dog)
+  {
+    PQclear(result);
+    return GET_DOG_ERROR;
+  }
   PQclear(result);
 
   return GET_DOG_OK;
