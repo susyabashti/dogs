@@ -2,8 +2,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include <errno.h>
 #include <pthread.h>
 #include "logging/logging.h"
+
+// How long db_pool_acquire() waits for a free connection before giving up.
+#define DB_POOL_ACQUIRE_TIMEOUT_SECONDS 5
 
 typedef struct
 {
@@ -107,22 +112,52 @@ int db_pool_init(size_t size)
   pool = calloc(size, sizeof(PGconn *));
   available = calloc(size, sizeof(int));
   if (!pool || !available)
+  {
+    log_msg(LOG_ERROR, "[DB] Failed to allocate pool arrays (size %zu).", size);
+    free(pool);
+    free(available);
+    pool = NULL;
+    available = NULL;
     return -1;
+  }
 
   pool_size = size;
   for (size_t i = 0; i < size; i++)
   {
     pool[i] = db_new_conn_internal();
     if (!pool[i])
+    {
+      log_msg(LOG_ERROR, "[DB] Failed to open pool connection %zu of %zu; aborting pool init.", i, size);
+      for (size_t j = 0; j < i; j++)
+      {
+        PQfinish(pool[j]);
+      }
+      free(pool);
+      free(available);
+      pool = NULL;
+      available = NULL;
+      pool_size = 0;
       return -1;
+    }
     available[i] = 1;
   }
   return 0;
 }
 
+static int timespec_before(const struct timespec *a, const struct timespec *b)
+{
+  if (a->tv_sec != b->tv_sec)
+    return a->tv_sec < b->tv_sec;
+  return a->tv_nsec < b->tv_nsec;
+}
+
 PGconn *db_pool_acquire(void)
 {
   PGconn *conn = NULL;
+  struct timespec deadline;
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += DB_POOL_ACQUIRE_TIMEOUT_SECONDS;
+
   pthread_mutex_lock(&pool_mutex);
   while (!conn)
   {
@@ -135,10 +170,23 @@ PGconn *db_pool_acquire(void)
         break;
       }
     }
-    if (!conn)
+    if (conn)
+      break;
+
+    int rc = pthread_cond_timedwait(&pool_cond, &pool_mutex, &deadline);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (rc == ETIMEDOUT || !timespec_before(&now, &deadline))
     {
-      pthread_cond_wait(&pool_cond, &pool_mutex);
+      pthread_mutex_unlock(&pool_mutex);
+      log_msg(LOG_WARN,
+              "[DB] Pool acquire timed out after %d s (%zu connection(s) busy).",
+              DB_POOL_ACQUIRE_TIMEOUT_SECONDS,
+              pool_size);
+      return NULL;
     }
+    // Any other return (EINTR / spurious wakeup) re-loops; the absolute
+    // deadline keeps the total wait bounded.
   }
   pthread_mutex_unlock(&pool_mutex);
   return conn;

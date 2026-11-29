@@ -50,8 +50,8 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
   PGconn *db_conn = db_pool_acquire();
   if (!db_conn)
   {
-    mg_send_http_error(conn, 500, "DB connection couldn't established.");
-    return 500;
+    mg_send_http_error(conn, 503, "DB connection couldn't established.");
+    return 503;
   }
   Dog **dogs;
   GetDogsByQueryStatus status = get_dogs_by_query(db_conn, next_cursor, limit, &dogs);
@@ -107,8 +107,8 @@ int get_dog_by_id_handler(struct mg_connection *conn, const struct mg_request_in
   PGconn *db_conn = db_pool_acquire();
   if (!db_conn)
   {
-    mg_send_http_error(conn, 500, "DB connection couldn't established.");
-    return 500;
+    mg_send_http_error(conn, 503, "DB connection couldn't established.");
+    return 503;
   }
 
   Dog *dog;

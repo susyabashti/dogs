@@ -2,6 +2,7 @@
 #include "unistd.h"
 #include "db_health.h"
 #include "db/db.h"
+#include "logging/logging.h"
 
 #define UPDATE_INTERVAL_SECONDS 30
 
@@ -10,21 +11,31 @@ static pthread_mutex_t status_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void update_db_status(void)
 {
+  DBStatus status = DB_STATUS_DOWN;
   PGconn *conn = db_pool_acquire();
-  if (conn && PQstatus(conn) == CONNECTION_OK)
+  if (!conn)
   {
-    pthread_mutex_lock(&status_mutex);
-    cached_status = DB_STATUS_UP;
-    pthread_mutex_unlock(&status_mutex);
+    log_msg(LOG_WARN, "[DB] Health check: pool acquire timed out; marking DB down.");
   }
   else
   {
-    pthread_mutex_lock(&status_mutex);
-    cached_status = DB_STATUS_DOWN;
-    pthread_mutex_unlock(&status_mutex);
-  }
-  if (conn)
+    PGresult *res = PQexec(conn, "SELECT 1");
+    if (res && PQresultStatus(res) == PGRES_TUPLES_OK)
+    {
+      status = DB_STATUS_UP;
+    }
+    else
+    {
+      log_msg(LOG_WARN, "[DB] Health check: SELECT 1 failed: %s", PQerrorMessage(conn));
+    }
+    if (res)
+      PQclear(res);
     db_pool_release(conn);
+  }
+
+  pthread_mutex_lock(&status_mutex);
+  cached_status = status;
+  pthread_mutex_unlock(&status_mutex);
 }
 
 static void *db_health_thread(void *arg)
