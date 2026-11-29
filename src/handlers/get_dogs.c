@@ -53,7 +53,8 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
     return http_send_json_error(conn, 503, "DB connection couldn't established.", NULL);
   }
   Dog **dogs;
-  GetDogsByQueryStatus status = get_dogs_by_query(db_conn, next_cursor, limit, &dogs);
+  long long total = 0;
+  GetDogsByQueryStatus status = get_dogs_by_query(db_conn, next_cursor, limit, &dogs, &total);
 
   // Release db connection
   db_pool_release(db_conn);
@@ -64,7 +65,7 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
   }
 
   size_t count = 0;
-  cJSON *json = dog_service_build_list_response(dogs, &count);
+  cJSON *json = dog_service_build_list_response(dogs, total, &count);
 
   char *str = cJSON_PrintUnformatted(json);
   if (!str)

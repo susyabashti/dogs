@@ -75,10 +75,13 @@ cJSON *dog_to_json(Dog *dog);
 // values above DOGS_MAX_LIMIT are capped at DOGS_MAX_LIMIT.
 int dog_service_resolve_limit(const char *limit_str);
 
-// Build the /api/dogs list response object: { data: [...], count: N, next_cursor: "..." }.
+// Build the /api/dogs list response object:
+// { data: [...], count: N, next_cursor: "...", total: M }.
+// total is the collection size, independent of the page, and is emitted LAST
+// so the existing data/count/next_cursor fields stay byte-identical.
 // Consumes the NULL-terminated dog list (frees every Dog and the array itself).
 // Pass NULL for an empty page. *out_count (optional) receives the number of dogs.
-cJSON *dog_service_build_list_response(Dog **dogs, size_t *out_count);
+cJSON *dog_service_build_list_response(Dog **dogs, long long total, size_t *out_count);
 
 typedef enum
 {
@@ -87,7 +90,11 @@ typedef enum
   GET_DOGS_BY_QUERY_ERROR
 } GetDogsByQueryStatus;
 
-GetDogsByQueryStatus get_dogs_by_query(PGconn *db_conn, const char *next_cursor, int limit, Dog ***out_dogs);
+// Page query and COUNT(*) run on the same pooled connection. On OK/EMPTY,
+// *out_dogs is the NULL-terminated list (NULL when empty) and *out_total the
+// collection size; on ERROR *out_dogs is NULL and *out_total is 0.
+GetDogsByQueryStatus
+get_dogs_by_query(PGconn *db_conn, const char *next_cursor, int limit, Dog ***out_dogs, long long *out_total);
 
 typedef enum
 {

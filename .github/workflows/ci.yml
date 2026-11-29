@@ -436,7 +436,14 @@ jobs:
           echo "==> GET /api/dogs?limit=2"
           curl -fsS "http://127.0.0.1:8080/api/dogs?limit=2" | tee /tmp/dogs.json
           echo
-          jq -e '(.count == 2) and ((.data | length) == 2) and ((.next_cursor | length) > 0)' /tmp/dogs.json
+          # total must equal the live collection size (queried via psql so
+          # the assertion stays valid if the seed data ever changes).
+          SEED_TOTAL=$(PGPASSWORD="$DB_PASSWORD" psql \
+            -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+            -tA -c 'SELECT COUNT(*) FROM dogs')
+          jq -e --argjson total "$SEED_TOTAL" \
+            '(.count == 2) and ((.data | length) == 2) and ((.next_cursor | length) > 0) and (.total == $total)' \
+            /tmp/dogs.json
 
           kill "$SERVER_PID"
           wait "$SERVER_PID" 2>/dev/null || true

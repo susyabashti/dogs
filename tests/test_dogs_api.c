@@ -47,6 +47,14 @@ static void assert_number_field(cJSON *json, const char *name, int expected)
   assert_int_equal(item->valueint, expected);
 }
 
+static void assert_number_field_ll(cJSON *json, const char *name, long long expected)
+{
+  cJSON *item = cJSON_GetObjectItem(json, name);
+  assert_non_null(item);
+  assert_true(cJSON_IsNumber(item));
+  assert_true(item->valuedouble == (double)expected);
+}
+
 // -------------------------------------------------
 // UUID validation
 // -------------------------------------------------
@@ -246,7 +254,7 @@ static void test_response_shape_and_cursor(void **state)
   dogs[2] = NULL;
 
   size_t count = 99;
-  cJSON *json = dog_service_build_list_response(dogs, &count);
+  cJSON *json = dog_service_build_list_response(dogs, 42, &count);
   assert_non_null(json);
   assert_true(cJSON_IsObject(json));
 
@@ -275,6 +283,12 @@ static void test_response_shape_and_cursor(void **state)
   assert_true(cJSON_IsString(cursor));
   assert_string_equal(cursor->valuestring, "22222222-2222-4222-8222-222222222222");
 
+  // total: the collection size, independent of the page, emitted LAST
+  assert_number_field_ll(json, "total", 42);
+
+  // Pinned field set: exactly {data, count, next_cursor, total}
+  assert_int_equal(cJSON_GetArraySize(json), 4);
+
   cJSON_Delete(json);
 }
 
@@ -286,7 +300,7 @@ static void test_response_single_row_cursor(void **state)
   dogs[1] = NULL;
 
   size_t count = 0;
-  cJSON *json = dog_service_build_list_response(dogs, &count);
+  cJSON *json = dog_service_build_list_response(dogs, 7, &count);
   assert_non_null(json);
 
   assert_int_equal(count, 1);
@@ -295,6 +309,8 @@ static void test_response_single_row_cursor(void **state)
   assert_non_null(cursor);
   assert_string_equal(cursor->valuestring, "33333333-3333-4333-8333-333333333333");
 
+  assert_number_field_ll(json, "total", 7);
+
   cJSON_Delete(json);
 }
 
@@ -302,7 +318,9 @@ static void test_response_empty_page_has_no_cursor(void **state)
 {
   (void)state;
   size_t count = 99;
-  cJSON *json = dog_service_build_list_response(NULL, &count);
+  // total is deliberately non-zero: an empty page ("past the end") is not an
+  // empty collection and must still carry the real collection size.
+  cJSON *json = dog_service_build_list_response(NULL, 3, &count);
   assert_non_null(json);
   assert_true(cJSON_IsObject(json));
 
@@ -325,6 +343,10 @@ static void test_response_empty_page_has_no_cursor(void **state)
     assert_true(cJSON_IsString(cursor));
     assert_int_equal(strlen(cursor->valuestring), 0);
   }
+
+  // total is still present on an empty page
+  assert_number_field_ll(json, "total", 3);
+  assert_int_equal(cJSON_GetArraySize(json), 4);
 
   cJSON_Delete(json);
 }

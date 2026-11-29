@@ -74,6 +74,24 @@ static int parse_int_field(const char *s, int *out)
   return 0;
 }
 
+static int parse_count_field(const char *s, long long *out)
+{
+  if (!s)
+    return -1;
+
+  // strtoll (not atol): detect overflow and trailing garbage; COUNT(*)
+  // can never be negative or empty.
+  errno = 0;
+  char *end = NULL;
+  long long v = strtoll(s, &end, 10);
+
+  if (end == s || *end != '\0' || errno == ERANGE || v < 0)
+    return -1;
+
+  *out = v;
+  return 0;
+}
+
 Dog *dog_from_fields(const char *id,
                      const char *breed,
                      const char *country_origin,
@@ -213,7 +231,7 @@ int dog_service_resolve_limit(const char *limit_str)
   return (int)limit;
 }
 
-cJSON *dog_service_build_list_response(Dog **dogs, size_t *out_count)
+cJSON *dog_service_build_list_response(Dog **dogs, long long total, size_t *out_count)
 {
   cJSON *json = cJSON_CreateObject();
   cJSON *array = cJSON_CreateArray();
@@ -239,6 +257,9 @@ cJSON *dog_service_build_list_response(Dog **dogs, size_t *out_count)
   cJSON_AddItemToObject(json, "data", array);
   cJSON_AddNumberToObject(json, "count", (double)count);
   cJSON_AddStringToObject(json, "next_cursor", next_cursor);
+  // total (collection size) is emitted LAST so the existing fields stay
+  // byte-identical in position and order.
+  cJSON_AddNumberToObject(json, "total", (double)total);
 
   if (out_count)
     *out_count = count;
@@ -250,11 +271,14 @@ void register_dog_service_prepared_statements(void)
 {
   db_register_prepared("get_dogs_by_query", "SELECT * FROM dogs WHERE id > $1 ORDER BY id ASC LIMIT $2");
   db_register_prepared("get_dog_by_id", "SELECT * FROM dogs WHERE id = $1");
+  db_register_prepared("count_dogs", "SELECT COUNT(*) FROM dogs");
 }
 
-GetDogsByQueryStatus get_dogs_by_query(PGconn *db_conn, const char *cursor, int limit, Dog ***out_dogs)
+GetDogsByQueryStatus
+get_dogs_by_query(PGconn *db_conn, const char *cursor, int limit, Dog ***out_dogs, long long *out_total)
 {
   *out_dogs = NULL;
+  *out_total = 0;
 
   const char *paramValues[2];
 
@@ -273,6 +297,22 @@ GetDogsByQueryStatus get_dogs_by_query(PGconn *db_conn, const char *cursor, int 
   }
 
   int rows = PQntuples(result);
+
+  // The collection size is independent of the page: an empty page still
+  // carries total (0 = empty collection, >0 = cursor past the end). A
+  // count failure fails the whole request - never serve a page with a
+  // missing/zero total.
+  PGresult *count_result = PQexecPrepared(db_conn, "count_dogs", 0, NULL, NULL, NULL, 0);
+  if (PQresultStatus(count_result) != PGRES_TUPLES_OK || PQntuples(count_result) != 1 ||
+      parse_count_field(PQgetvalue(count_result, 0, 0), out_total) != 0)
+  {
+    log_msg(LOG_ERROR, "DB count query failed: %s", PQerrorMessage(db_conn));
+    PQclear(count_result);
+    PQclear(result);
+    return GET_DOGS_BY_QUERY_ERROR;
+  }
+  PQclear(count_result);
+
   if (rows == 0)
   {
     PQclear(result);
