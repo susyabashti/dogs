@@ -17,5 +17,10 @@ PGconn *db_pool_acquire(void);
 // Return a connection to the pool.
 void db_pool_release(const PGconn *conn);
 
+// Drop all connections currently back in the pool (in-flight connections are
+// dropped by db_pool_release() instead). Used by the health checker after a
+// failed probe so the pool re-establishes fresh connections quickly.
+void db_pool_reset(void);
+
 // Close all connections and free the pool.
 void db_pool_destroy(void);

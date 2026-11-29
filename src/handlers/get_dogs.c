@@ -5,6 +5,7 @@
 #include "stdlib.h"
 #include "services/dog_service/dog_service.h"
 #include "helpers/uuid/uuid.h"
+#include "http/http.h"
 
 #define DEFAULT_CURSOR_STR "00000000-0000-0000-0000-000000000000"
 
@@ -34,8 +35,7 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
     {
       if (!is_valid_uuid(next_cursor_str))
       {
-        mg_send_http_error(conn, 400, "Invalid next_cursor format.");
-        return 400;
+        return http_send_json_error(conn, 400, "Invalid next_cursor format.", NULL);
       }
 
       next_cursor = next_cursor_str;
@@ -50,8 +50,7 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
   PGconn *db_conn = db_pool_acquire();
   if (!db_conn)
   {
-    mg_send_http_error(conn, 503, "DB connection couldn't established.");
-    return 503;
+    return http_send_json_error(conn, 503, "DB connection couldn't established.", NULL);
   }
   Dog **dogs;
   GetDogsByQueryStatus status = get_dogs_by_query(db_conn, next_cursor, limit, &dogs);
@@ -61,8 +60,7 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
 
   if (status == GET_DOGS_BY_QUERY_ERROR)
   {
-    mg_send_http_error(conn, 500, "Error retrieving dogs.");
-    return 500;
+    return http_send_json_error(conn, 500, "Error retrieving dogs.", NULL);
   }
 
   size_t count = 0;
@@ -72,8 +70,7 @@ int get_all_dogs_handler(struct mg_connection *conn, const struct mg_request_inf
   if (!str)
   {
     cJSON_Delete(json);
-    mg_send_http_error(conn, 500, "Failed to serialize dog data.");
-    return 500;
+    return http_send_json_error(conn, 500, "Failed to serialize dog data.", NULL);
   }
 
   size_t body_len = strlen(str);
@@ -94,21 +91,18 @@ int get_dog_by_id_handler(struct mg_connection *conn, const struct mg_request_in
   const char *dog_id = uri + prefix_len;
   if (!dog_id || strlen(dog_id) == 0)
   {
-    mg_send_http_error(conn, 400, "Bad request");
-    return 400;
+    return http_send_json_error(conn, 400, "Bad request", NULL);
   }
 
   if (!is_valid_uuid(dog_id))
   {
-    mg_send_http_error(conn, 400, "Invalid dog_id format.");
-    return 400;
+    return http_send_json_error(conn, 400, "Invalid dog_id format.", NULL);
   }
 
   PGconn *db_conn = db_pool_acquire();
   if (!db_conn)
   {
-    mg_send_http_error(conn, 503, "DB connection couldn't established.");
-    return 503;
+    return http_send_json_error(conn, 503, "DB connection couldn't established.", NULL);
   }
 
   Dog *dog;
@@ -119,14 +113,12 @@ int get_dog_by_id_handler(struct mg_connection *conn, const struct mg_request_in
 
   if (status == GET_DOG_ERROR)
   {
-    mg_send_http_error(conn, 500, "Error retrieving dog by id.");
-    return 500;
+    return http_send_json_error(conn, 500, "Error retrieving dog by id.", NULL);
   }
 
   if (status == GET_DOG_NOT_FOUND)
   {
-    mg_send_http_error(conn, 404, "Dog not found.");
-    return 404;
+    return http_send_json_error(conn, 404, "Dog not found.", NULL);
   }
 
   cJSON *json = dog_to_json(dog);
@@ -137,8 +129,7 @@ int get_dog_by_id_handler(struct mg_connection *conn, const struct mg_request_in
 
   if (!json_str)
   {
-    mg_send_http_error(conn, 500, "Failed to serialize dog data.");
-    return 500;
+    return http_send_json_error(conn, 500, "Failed to serialize dog data.", NULL);
   }
 
   size_t json_str_len = strlen(json_str);
@@ -157,16 +148,23 @@ int dogs_dispatcher_handler(struct mg_connection *conn, void *ignored)
   const char *uri = req->local_uri;
   const char *method = req->request_method;
 
-  if (strcmp(method, "GET") == 0 && strcmp(uri, "/api/dogs") == 0)
-  {
-    return get_all_dogs_handler(conn, req);
-  }
+  const int is_dogs_collection = strcmp(uri, "/api/dogs") == 0;
+  const int is_dogs_item = strncmp(uri, "/api/dogs/", 10) == 0 && strlen(uri) > 10;
 
-  if (strcmp(method, "GET") == 0 && strncmp(uri, "/api/dogs/", 10) == 0 && strlen(uri) > 10)
+  if (is_dogs_collection || is_dogs_item)
   {
+    if (strcmp(method, "GET") != 0)
+    {
+      return http_send_json_error(conn, 405, "Method not allowed.", "Allow: GET");
+    }
+
+    if (is_dogs_collection)
+    {
+      return get_all_dogs_handler(conn, req);
+    }
+
     return get_dog_by_id_handler(conn, req);
   }
 
-  mg_printf(conn, "HTTP/1.1 404 Not Found\r\n\r\n");
-  return 404;
+  return http_send_json_error(conn, 404, "Not found.", NULL);
 }

@@ -27,6 +27,13 @@ static void update_db_status(void)
     else
     {
       log_msg(LOG_WARN, "[DB] Health check: SELECT 1 failed: %s", PQerrorMessage(conn));
+      // The database just failed a real round-trip: the other connections
+      // sitting idle in the pool are suspect (e.g. postgres restarted).
+      // Drop them now so the next tick re-establishes a fresh connection
+      // instead of burning one dead pooled connection per tick. Our own
+      // (dead) connection is dropped by db_pool_release() below; connections
+      // held by in-flight requests are dropped on their release.
+      db_pool_reset();
     }
     if (res)
       PQclear(res);

@@ -10,6 +10,15 @@
 // How long db_pool_acquire() waits for a free connection before giving up.
 #define DB_POOL_ACQUIRE_TIMEOUT_SECONDS 5
 
+// Bounded TCP connect attempts so a dead/refused database cannot tie up a
+// refilling thread (or the startup pool init) for the OS default timeout
+// (~2 min).
+#define DB_POOL_CONNECT_TIMEOUT_SECONDS 3
+
+// Minimum time between refill attempts in db_pool_acquire(), so that a
+// downed database cannot trigger a connection storm.
+#define DB_POOL_REFILL_INTERVAL_SECONDS 2
+
 typedef struct
 {
   char *name;
@@ -21,6 +30,7 @@ static size_t pool_size = 0;
 static int *available = NULL;
 static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pool_cond = PTHREAD_COND_INITIALIZER;
+static struct timespec last_refill = {0, 0}; // guarded by pool_mutex
 
 static PreparedStmt *prepared_stmts = NULL;
 static size_t num_prepared_stmts = 0;
@@ -82,12 +92,13 @@ static PGconn *db_new_conn_internal(void)
   char conninfo[256];
   snprintf(conninfo,
            sizeof(conninfo),
-           "host=%s dbname=%s user=%s password=%s port=%s",
+           "host=%s dbname=%s user=%s password=%s port=%s connect_timeout=%d",
            host,
            dbName,
            user,
            pass,
-           port);
+           port,
+           DB_POOL_CONNECT_TIMEOUT_SECONDS);
 
   PGconn *conn = PQconnectdb(conninfo);
   if (PQstatus(conn) != CONNECTION_OK)
@@ -173,10 +184,79 @@ PGconn *db_pool_acquire(void)
     if (conn)
       break;
 
-    int rc = pthread_cond_timedwait(&pool_cond, &pool_mutex, &deadline);
+    // Pool slots can be left empty when their backend died (e.g. postgres
+    // restarted): db_pool_release() drops the dead connection without
+    // replacing it. Refill one empty slot, rate-limited so a downed database
+    // cannot trigger a connection storm. The connect itself runs with the
+    // pool mutex released, so no other acquire/release caller is stalled for
+    // its duration.
+    int refill_index = -1;
+    for (size_t i = 0; i < pool_size; i++)
+    {
+      if (!pool[i])
+      {
+        refill_index = (int)i;
+        break;
+      }
+    }
+
+    int refilled = 0;
+    if (refill_index >= 0)
+    {
+      struct timespec now;
+      clock_gettime(CLOCK_REALTIME, &now);
+      if (now.tv_sec - last_refill.tv_sec >= DB_POOL_REFILL_INTERVAL_SECONDS)
+      {
+        int slot = refill_index;
+        last_refill = now;
+        pthread_mutex_unlock(&pool_mutex);
+        PGconn *fresh = db_new_conn_internal();
+        pthread_mutex_lock(&pool_mutex);
+        if (fresh)
+        {
+          if (pool[slot] == NULL)
+          {
+            pool[slot] = fresh;
+            available[slot] = 1;
+            pthread_cond_signal(&pool_cond);
+            refilled = 1;
+          }
+          else
+          {
+            // A concurrent refiller won this slot; drop the duplicate.
+            PQfinish(fresh);
+          }
+        }
+      }
+    }
+
+    // A successful refill must not fall through to the wait: re-scan the
+    // slots at the top of the loop so the thread that reconnected picks up
+    // its own connection instead of waiting out the deadline.
+    if (refilled)
+    {
+      continue;
+    }
+
+    // If a refill is pending but rate-limited, only wait until the gate
+    // opens (or the deadline): sleeping the full deadline would return a
+    // spurious timeout while the database is actually reachable.
+    struct timespec wait_until = deadline;
+    if (refill_index >= 0)
+    {
+      struct timespec gate_open;
+      clock_gettime(CLOCK_REALTIME, &gate_open);
+      gate_open.tv_sec = last_refill.tv_sec + DB_POOL_REFILL_INTERVAL_SECONDS;
+      if (!timespec_before(&deadline, &gate_open))
+      {
+        wait_until = gate_open;
+      }
+    }
+
+    (void)pthread_cond_timedwait(&pool_cond, &pool_mutex, &wait_until);
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    if (rc == ETIMEDOUT || !timespec_before(&now, &deadline))
+    if (!timespec_before(&now, &deadline))
     {
       pthread_mutex_unlock(&pool_mutex);
       log_msg(LOG_WARN,
@@ -185,8 +265,8 @@ PGconn *db_pool_acquire(void)
               pool_size);
       return NULL;
     }
-    // Any other return (EINTR / spurious wakeup) re-loops; the absolute
-    // deadline keeps the total wait bounded.
+    // Woken early (signal) or timed out at the refill gate: re-loop; the
+    // absolute deadline keeps the total wait bounded.
   }
   pthread_mutex_unlock(&pool_mutex);
   return conn;
@@ -194,16 +274,59 @@ PGconn *db_pool_acquire(void)
 
 void db_pool_release(const PGconn *conn)
 {
+  if (!conn)
+    return;
+
   pthread_mutex_lock(&pool_mutex);
   for (size_t i = 0; i < pool_size; i++)
   {
     if (pool[i] == conn)
     {
-      available[i] = 1;
-      pthread_cond_signal(&pool_cond);
+      if (PQstatus(conn) != CONNECTION_OK)
+      {
+        // The backend died (e.g. postgres restarted). Drop the dead
+        // connection and leave the slot empty. No connect happens here:
+        // replacing the slot is the job of the next db_pool_acquire()
+        // (rate-limited, and done without holding the pool mutex), so a
+        // release of a dead connection can never stall the pool behind a
+        // connect attempt.
+        PQfinish((PGconn *)conn);
+        pool[i] = NULL;
+        available[i] = 0;
+        // Wake a waiter so it can try the refill immediately.
+        pthread_cond_signal(&pool_cond);
+      }
+      else
+      {
+        available[i] = 1;
+        pthread_cond_signal(&pool_cond);
+      }
       break;
     }
   }
+  pthread_mutex_unlock(&pool_mutex);
+}
+
+// Drop every connection that is currently back in the pool (available).
+// Connections checked out by other threads are left alone; db_pool_release()
+// drops them when it finds their backend dead. Called by the health checker
+// after a failed probe: the database just failed a real round-trip, so the
+// idle pooled connections are suspect (e.g. postgres restarted). Dropping
+// them now lets the pool re-establish fresh connections on the next acquire
+// instead of burning one dead connection per health tick.
+void db_pool_reset(void)
+{
+  pthread_mutex_lock(&pool_mutex);
+  for (size_t i = 0; i < pool_size; i++)
+  {
+    if (pool[i] && available[i])
+    {
+      PQfinish(pool[i]);
+      pool[i] = NULL;
+      available[i] = 0;
+    }
+  }
+  pthread_cond_broadcast(&pool_cond);
   pthread_mutex_unlock(&pool_mutex);
 }
 
